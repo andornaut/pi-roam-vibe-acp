@@ -49,6 +49,14 @@ const edit = {
 } as unknown as Edit;
 const COMMAND_PATH = "/opt/vibe-acp";
 
+const descriptionOf = (control: HTMLElement) => {
+  const id = control.getAttribute("aria-describedby");
+  assert.ok(id);
+  const description = document.getElementById(id);
+  assert.ok(description);
+  return description.textContent ?? "";
+};
+
 it("turns on auto approval and says when it has no effect", async () => {
   page.render(
     <VibeOptions
@@ -59,9 +67,47 @@ it("turns on auto approval and says when it has no effect", async () => {
   );
   await page.screen.findByText(/No effect while Vibe's own tools are off/);
   await page.user.click(
-    page.screen.getByRole("switch", { name: /Auto approval/ }),
+    page.screen.getByRole("switch", { name: "Auto approval" }),
   );
   await waitFor(() => assert.deepEqual(sent, [{ autoApprove: true }]));
+  assert.deepEqual(page.errors, []);
+});
+
+it("names switches by their labels and links all field help", async () => {
+  page.render(
+    <VibeOptions
+      commandPath={COMMAND_PATH}
+      edit={edit}
+      settings={DEFAULT_SETTINGS}
+    />,
+  );
+  const ownTools = await page.screen.findByRole("switch", {
+    name: "Vibe's own tools",
+  });
+  const autoApprove = await page.screen.findByRole("switch", {
+    name: "Auto approval",
+  });
+  assert.match(
+    descriptionOf(ownTools),
+    /^Let Vibe use its own file and shell tools/,
+  );
+  assert.match(
+    descriptionOf(autoApprove),
+    /No effect while Vibe's own tools are off/,
+  );
+
+  const command = await page.screen.findByLabelText("vibe-acp path");
+  assert.equal(
+    descriptionOf(command),
+    "Full path of the program. Leave blank to find it automatically.",
+  );
+  const idle = page.screen.getByLabelText(
+    "Close unused sessions after (minutes)",
+  );
+  assert.equal(
+    descriptionOf(idle),
+    "The next message then opens a new Vibe session with the whole conversation.",
+  );
   assert.deepEqual(page.errors, []);
 });
 

@@ -35,6 +35,13 @@ import { vibePlugin } from "../plugin.ts";
 import web from "../web.tsx";
 
 const provider = ids.thing("vibe", VibeModels);
+const settingsNote =
+  "These Mistral Vibe settings are shared by everyone and all agent workers on this Pi, " +
+  "not a personal preference.";
+const readOnlyNote =
+  "Read-only here. Someone with Edit access can change the shared Mistral Vibe settings.";
+const configKeptReadOnlyNote =
+  "Read-only here. This provider comes from configuration; edit the configuration to change it.";
 
 let page: PageStandIns | undefined;
 afterEach(() => page?.close(context));
@@ -126,7 +133,14 @@ async function opened(
 
 it("is discovered, and an Admin's change goes through the provider", async () => {
   const { on, settings } = await opened("admin", ["read", "manage", "edit"]);
-  await on.user.click(on.screen.getByRole("switch", { name: /Auto approval/ }));
+  await on.screen.findByText(settingsNote);
+  assert.equal(
+    document.querySelector("[data-vibe-settings]")?.hasAttribute("inert"),
+    false,
+  );
+  assert.equal(on.screen.queryByText(readOnlyNote), null);
+  assert.equal(on.screen.queryByText(configKeptReadOnlyNote), null);
+  await on.user.click(on.screen.getByRole("switch", { name: "Auto approval" }));
   await waitFor(() => assert.equal(settings.value.autoApprove, true));
   assert.deepEqual(
     on.log.calls
@@ -145,6 +159,12 @@ it("offers a kept provider no edit or manage control", async () => {
     layer: "pi",
     file: "vibe.json",
   });
+  await on.screen.findByText(configKeptReadOnlyNote);
+  assert.equal(
+    document.querySelector("[data-vibe-settings]")?.hasAttribute("inert"),
+    true,
+  );
+  assert.equal(on.screen.queryByText(readOnlyNote), null);
   await waitFor(() => {
     assert.equal(on.screen.queryAllByRole("textbox").length, 0);
     assert.equal(on.screen.queryAllByRole("button").length, 0);
@@ -166,18 +186,25 @@ const READERS = [
     role: "viewer",
     ticks: ["read", "readSettings"],
     readOnly: false,
+    note: readOnlyNote,
   },
   {
     name: "offers an Admin no control where the part is read-only",
     role: "admin",
     ticks: ["read", "manage", "edit"],
     readOnly: true,
+    note: readOnlyNote,
   },
 ] as const;
 
-for (const { name, readOnly, role, ticks } of READERS) {
+for (const { name, note, readOnly, role, ticks } of READERS) {
   it(name, async () => {
     const { on } = await opened(role, ticks, readOnly);
+    await on.screen.findByText(note);
+    assert.equal(
+      document.querySelector("[data-vibe-settings]")?.hasAttribute("inert"),
+      true,
+    );
     assert.equal(on.screen.queryAllByRole("textbox").length, 0);
     assert.equal(on.screen.queryAllByRole("button").length, 0);
     assert.deepEqual(

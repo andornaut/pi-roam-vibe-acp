@@ -5,6 +5,13 @@ export const messages = vibePlugin.messages({
   en: {
     modelsTitle: "Mistral Vibe",
     modelsStatus: "Uses this machine's Vibe sign-in",
+    settingsNote:
+      "These Mistral Vibe settings are shared by everyone and all agent workers on this Pi, " +
+      "not a personal preference.",
+    readOnlyNote:
+      "Read-only here. Someone with Edit access can change the shared Mistral Vibe settings.",
+    configKeptReadOnlyNote:
+      "Read-only here. This provider comes from configuration; edit the configuration to change it.",
     catalogFailed: "Couldn't list Mistral Vibe models",
     tickEdit: "Change the Mistral Vibe settings",
     tickReadSettings: "Read the Mistral Vibe settings",
