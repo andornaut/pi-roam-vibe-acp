@@ -35,6 +35,7 @@ import {
   SessionWorkspace,
 } from "@earendil-works/pi-roam/v1/sessions";
 import {
+  builtInPlugin,
   owner as machineOwner,
   type PagePerson,
   person,
@@ -219,6 +220,18 @@ async function poll<T>(
   return poll(read, what);
 }
 
+async function fileExists(path: string): Promise<boolean> {
+  try {
+    await readFile(path, "utf8");
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return false;
+    }
+    throw error;
+  }
+}
+
 async function start(
   expectedModels: readonly string[] = ["fake-one", "fake-two"],
 ): Promise<SessionId> {
@@ -271,6 +284,18 @@ function textOf(entry: EntryRecord | undefined): string {
   return message?.role === "assistant"
     ? message.content.map((p) => (p.type === "text" ? p.text : "")).join("")
     : "";
+}
+
+function userTextOf(entry: EntryRecord | undefined): string {
+  const message = entry?.model?.[0];
+  if (message?.role !== "user") {
+    return "";
+  }
+  return typeof message.content === "string"
+    ? message.content
+    : message.content
+        .map((part) => (part.type === "text" ? part.text : ""))
+        .join("");
 }
 
 /** Sends `text` and returns the resulting entries through the final assistant reply. */
@@ -435,6 +460,12 @@ type Report = {
   readonly behavior: string;
   readonly permissionOutcomes: readonly string[];
   readonly env: { readonly VIBE_DEFAULT_AGENT: string | null };
+  readonly prompts: readonly string[];
+  readonly cancelReceived: boolean;
+  readonly cancelCount: number;
+  readonly newSessionIds: readonly string[];
+  readonly closedSessionIds: readonly string[];
+  readonly overlaps: number;
 };
 
 /** Reports from agent processes that received at least one prompt. */
@@ -445,9 +476,7 @@ async function reports(): Promise<Report[]> {
   const all = await Promise.all(
     names.map(
       async (name) =>
-        JSON.parse(await readFile(join(scratch, name), "utf8")) as Report & {
-          readonly prompts: readonly string[];
-        },
+        JSON.parse(await readFile(join(scratch, name), "utf8")) as Report,
     ),
   );
   return all.filter(({ prompts }) => prompts.length > 0);
@@ -458,9 +487,17 @@ async function configure(
   change: VibeSettingsChange,
   who: PagePerson = owner,
 ): Promise<VibeSettings> {
-  return (await t.client(who, context)).root(async (ctx) => {
+  return configureAt(t, who, change);
+}
+
+async function configureAt(
+  server: TestServer,
+  who: PagePerson,
+  change: VibeSettingsChange,
+): Promise<VibeSettings> {
+  return (await server.client(who, context)).root(async (ctx) => {
     const things = await ctx.get(ThingsList, {
-      workspace: await piOf(),
+      workspace: await piOf(server),
       kind: VibeModels.name,
       from: "here",
     });
@@ -472,7 +509,7 @@ async function configure(
       )
     ).rows;
     const provider = await ctx.get(VibeModels.contract, {
-      workspace: await piOf(),
+      workspace: await piOf(server),
       thing: idOf(VibeModels, row!)!,
     });
     const edit = withTicks(provider, "edit");
@@ -483,8 +520,8 @@ async function configure(
   }, context);
 }
 
-async function piOf() {
-  return t.host.root(
+async function piOf(server: TestServer = t) {
+  return server.host.root(
     async (ctx) => (await ctx.get(Things, {})).pi({}, ctx),
     context,
   );
@@ -628,6 +665,315 @@ async function steerCalls(path: string): Promise<SteerCall[]> {
     throw error;
   }
 }
+
+it("interrupts a pending ACP prompt and answers the canonical reprompt once", async () => {
+  const gate = join(scratch, "steer-prompt-gate");
+  const log = join(scratch, "steer-e2e.jsonl");
+  await behave("provider-steering-pending", "--prompt-gate", gate);
+  const plugin = await staged(log);
+  const server = await testServer(
+    { plugins: [plugin, TEST_MODEL_PROVIDER] },
+    context,
+  );
+  try {
+    const by = await machineOwner(server, context);
+    assert.equal(
+      (await configureAt(server, by, { command: wrapper })).command,
+      wrapper,
+    );
+    const choice = await server.host.root(async (ctx) => {
+      const things = await ctx.get(Things, {});
+      const pi = await things.pi({}, ctx);
+      const models = withTicks(
+        await ctx.get(SessionModels, { workspace: pi, agents: "new" }),
+        "worker",
+      )!;
+      await until(models.complete, Boolean, within("the models", ctx));
+      const row = await poll(
+        async () =>
+          (await models.list({}, ctx)).find((each) => {
+            const ids = each.models.map(({ model }) => model);
+            return (
+              ids.length === 2 &&
+              ids.every((id, index) => id === ["fake-one", "fake-two"][index])
+            );
+          }),
+        "the Vibe models",
+      );
+      assert.deepEqual(
+        row.models.map(({ model }) => model),
+        ["fake-one", "fake-two"],
+      );
+      return {
+        provider: row.provider,
+        model: row.models[0]!.model,
+        thinking: "off",
+      } as const;
+    }, context);
+    const firstReport = await (async () => {
+      // The fixture supplies the faux provider; the real provider needs its worker too.
+      const h = await testHarness(
+        server,
+        {
+          plugins: [plugin, builtInPlugin("providers")],
+          settings: "agent thing",
+        },
+        context,
+      );
+      try {
+        const initial = await h.harness(context);
+        const initialRoot = await initial.durable.root(context);
+        const key = conversationKey(initialRoot.id);
+        await (
+          await server.client(by, context)
+        ).root(async (ctx) => {
+          const things = await ctx.get(ThingsList, {
+            workspace: h.session,
+            kind: AgentKind.name,
+            from: "",
+          } as never);
+          const [row] = (
+            await until(
+              things.list,
+              (listed) => listed.rows.length > 0,
+              within("agent", ctx),
+            )
+          ).rows;
+          const agent = await ctx.get(AgentKind.contract, {
+            workspace: h.session,
+            thing: idOf(AgentKind, row!)!,
+          } as never);
+          await withTicks(agent, "configure")!.setModel(
+            { conversation: key, model: choice },
+            ctx,
+          );
+        }, context);
+        await h.restart(context);
+        const open = await h.harness(context);
+        const root = await open.durable.root(context);
+        const settings = await h.host.registry(SessionSettings, context);
+        await until(
+          settings,
+          (value) => {
+            if (value?.known !== true) {
+              return false;
+            }
+            const model = value.conversations.get(key)?.model ?? value.model;
+            return (
+              model !== null &&
+              model !== undefined &&
+              model.provider === choice.provider &&
+              model.model === choice.model
+            );
+          },
+          within("the Vibe settings", context),
+        );
+        const rootAgent = await poll(async () => {
+          const state = await open.durable.snapshot(AgentDoc, root.id, context);
+          const model = state?.model;
+          if (
+            state === undefined ||
+            model === undefined ||
+            model.provider !== choice.provider ||
+            model.modelId !== choice.model
+          ) {
+            return undefined;
+          }
+          return state;
+        }, "the root Vibe model");
+        assert.equal(rootAgent.thinkingLevel, choice.thinking);
+        const author = {
+          kind: "person",
+          person: by.person,
+          name: by.name,
+        } as const;
+        const submit = (text: string, whenBusy: "steer" | "followUp") =>
+          open.submit(
+            key,
+            { text, requestId: uuidv7(), author, whenBusy },
+            context,
+          );
+        const record = async (id: Awaited<ReturnType<typeof submit>>) =>
+          (await open.durable.submission(id, context))!.status(context);
+        const placed = (id: Awaited<ReturnType<typeof submit>>) =>
+          poll(async () => {
+            const current = await record(id);
+            if (current.type === "input" && current.status === "queued") {
+              return undefined;
+            }
+            if (current.type !== "input" || current.status !== "placed") {
+              throw new Error(
+                `submission ${id} was not placed: ${current.status}`,
+              );
+            }
+            return current;
+          }, "the canonical placement");
+        const answered = (id: Awaited<ReturnType<typeof submit>>) =>
+          poll(async () => {
+            const current = await record(id);
+            if (
+              current.type === "input" &&
+              (current.status === "queued" || current.status === "placed")
+            ) {
+              return undefined;
+            }
+            if (current.type !== "input" || current.status !== "done") {
+              throw new Error(
+                `submission ${id} did not answer: ${current.status}`,
+              );
+            }
+            return current;
+          }, "the submission answer");
+        const entries = async () =>
+          (await root.entries({ order: "ascending" }, 100, undefined, context))
+            .items as EntryRecord[];
+        const first = await submit("first", "steer");
+        assert.equal((await record(first)).status, "placed");
+        await poll(
+          async () =>
+            (await fileExists(`${gate}.received`)) ? true : undefined,
+          "the first ACP prompt",
+        );
+        await delay(150);
+        const provider = await open.durable.snapshot(
+          ProviderDoc,
+          root.id,
+          context,
+        );
+        assert.ok(provider);
+        const followUp = await submit("followUp while busy", "followUp");
+        await delay(150);
+        assert.deepEqual(await steerCalls(log), []);
+        assert.equal((await record(first)).status, "placed");
+        assert.equal((await record(followUp)).status, "queued");
+        const steer = await submit("steer while busy", "steer");
+        const calls = await poll(async () => {
+          const found = await steerCalls(log);
+          return found.length > 0 ? found : undefined;
+        }, "the host steer signal");
+        assert.equal(calls.length, 1);
+        assert.equal(calls[0]!.sessionId, provider.sessionId);
+        const interrupted = await answered(first);
+        const interruptedEntries = await entries();
+        const interruptedAnswer = interruptedEntries.find(
+          (entry) => entry.id === interrupted.answer,
+        );
+        assert.ok(interruptedAnswer);
+        const interruptedMessage = interruptedAnswer.model?.[0];
+        assert.equal(
+          interruptedMessage?.role === "assistant"
+            ? interruptedMessage.stopReason
+            : undefined,
+          "stop",
+        );
+        assert.equal(textOf(interruptedAnswer), "");
+        const steerPlaced = await placed(steer);
+        const followUpPlaced = await placed(followUp);
+        const placedEntries = await entries();
+        const steerEntries = placedEntries.filter((entry) =>
+          userTextOf(entry).includes("steer while busy"),
+        );
+        assert.equal(steerEntries.length, 1);
+        assert.equal(steerEntries[0]!.kind, "pi.harness.input");
+        assert.equal(steerEntries[0]!.id, steerPlaced.entry);
+        assert.equal(
+          userTextOf(steerEntries[0]).split("steer while busy").length - 1,
+          1,
+        );
+        const followUpEntries = placedEntries.filter((entry) =>
+          userTextOf(entry).includes("followUp while busy"),
+        );
+        assert.equal(followUpEntries.length, 1);
+        assert.equal(followUpEntries[0]!.kind, "pi.harness.input");
+        assert.equal(followUpEntries[0]!.id, followUpPlaced.entry);
+        assert.equal(
+          userTextOf(followUpEntries[0]).split("followUp while busy").length -
+            1,
+          1,
+        );
+        const interruptedReports = await poll(async () => {
+          const found = (await reports()).filter(
+            (report) => report.behavior === "provider-steering-pending",
+          );
+          return found.length > 0 ? found : undefined;
+        }, "the interrupted ACP report");
+        assert.equal(interruptedReports.length, 1);
+        const report = interruptedReports[0]!;
+        assert.equal(report.cancelReceived, true);
+        assert.equal(report.cancelCount, 1);
+        assert.equal(report.overlaps, 0);
+        assert.equal(report.prompts.length, 1);
+        assert.equal(report.newSessionIds.length, 1);
+        assert.ok(report.closedSessionIds.includes(report.newSessionIds[0]!));
+        assert.ok(!report.prompts[0]!.includes("steer while busy"));
+        assert.ok(!report.prompts[0]!.includes("followUp while busy"));
+        await writeFile(gate, "");
+        const [steerAnswer, followUpAnswer] = await Promise.all([
+          answered(steer),
+          answered(followUp),
+        ]);
+        const finalEntries = await entries();
+        const canonicalAnswer = finalEntries.find(
+          (entry) => entry.id === steerAnswer.answer,
+        );
+        assert.ok(canonicalAnswer);
+        const canonicalMessage = canonicalAnswer.model?.[0];
+        assert.equal(
+          canonicalMessage?.role === "assistant"
+            ? canonicalMessage.stopReason
+            : undefined,
+          "stop",
+        );
+        assert.equal(followUpAnswer.answer, steerAnswer.answer);
+        assert.notEqual(textOf(canonicalAnswer), "");
+        assert.equal(
+          finalEntries.filter((entry) =>
+            userTextOf(entry).includes("steer while busy"),
+          ).length,
+          1,
+        );
+        assert.equal(
+          finalEntries.filter((entry) =>
+            userTextOf(entry).includes("followUp while busy"),
+          ).length,
+          1,
+        );
+        return report;
+      } finally {
+        await writeFile(gate, "").catch(() => undefined);
+        await h.close(context);
+      }
+    })();
+    const finalReports = await poll(async () => {
+      const found = (await reports()).filter(
+        (report) => report.behavior === "provider-steering-pending",
+      );
+      return found.length >= 2 ? found : undefined;
+    }, "the fresh ACP report");
+    assert.equal(finalReports.length, 2);
+    const secondReport = finalReports.find(
+      (report) => report.newSessionIds[0] !== firstReport.newSessionIds[0],
+    );
+    assert.ok(secondReport);
+    assert.equal(secondReport.cancelReceived, false);
+    assert.equal(secondReport.cancelCount, 0);
+    assert.equal(secondReport.overlaps, 0);
+    assert.equal(secondReport.prompts.length, 1);
+    assert.equal(secondReport.newSessionIds.length, 1);
+    assert.notEqual(
+      secondReport.newSessionIds[0],
+      firstReport.newSessionIds[0],
+    );
+    assert.ok(
+      secondReport.closedSessionIds.includes(secondReport.newSessionIds[0]!),
+    );
+    const prompt = secondReport.prompts[0]!;
+    assert.equal(prompt.split("steer while busy").length - 1, 1);
+    assert.equal(prompt.split("followUp while busy").length - 1, 1);
+  } finally {
+    await server.close(context);
+  }
+});
 
 // Instrument the pinned fork's real notifier without replacing its behavior.
 // This covers host observation, not the fork's cancellation or pre-tool phase check.
