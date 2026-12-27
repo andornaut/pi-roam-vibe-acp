@@ -520,6 +520,51 @@ async function configureAt(
   }, context);
 }
 
+/** Reads the plugin's settings and effective command as `who`. */
+async function readSettings(who: PagePerson = owner): Promise<{
+  settings: VibeSettings;
+  commandPath: string;
+  canConfigure: boolean;
+}> {
+  return (await t.client(who, context)).root(async (ctx) => {
+    const things = await ctx.get(ThingsList, {
+      workspace: await piOf(t),
+      kind: VibeModels.name,
+      from: "here",
+    });
+    const [row] = (
+      await until(
+        things.list,
+        (l) => l.rows.length > 0,
+        within("provider", ctx),
+      )
+    ).rows;
+    const provider = await ctx.get(VibeModels.contract, {
+      workspace: await piOf(t),
+      thing: idOf(VibeModels, row!)!,
+    });
+    const read = withTicks(provider, "readSettings");
+    if (read === undefined) {
+      throw new Error("no ReadSettings");
+    }
+    assert.ok(read.settings);
+    assert.ok(read.commandPath);
+    return {
+      settings: await until(
+        read.settings,
+        () => true,
+        within("the Vibe settings", ctx),
+      ),
+      commandPath: await until(
+        read.commandPath,
+        () => true,
+        within("the Vibe command path", ctx),
+      ),
+      canConfigure: read.configure !== undefined,
+    };
+  }, context);
+}
+
 async function piOf(server: TestServer = t) {
   return server.host.root(
     async (ctx) => (await ctx.get(Things, {})).pi({}, ctx),
@@ -633,6 +678,29 @@ it("refuses a path that is not a program and settings out of range", async () =>
   await assert.rejects(configure({ command: scratch }), /not a program/);
   await assert.rejects(configure({ idleMinutes: 0 }));
   assert.equal((await configure({ command: wrapper })).command, wrapper);
+});
+
+it("reads and writes Settings through the public API without the UI", async () => {
+  const ann = await person(
+    t,
+    { name: "Ann", in: [await piOf()], role: "viewer" },
+    context,
+  );
+  const written = await configure({
+    idleMinutes: 30,
+    ownTools: true,
+    autoApprove: true,
+  });
+  assert.deepEqual(written, {
+    command: wrapper,
+    idleMinutes: 30,
+    ownTools: true,
+    autoApprove: true,
+  });
+  const read = await readSettings(ann);
+  assert.deepEqual(read.settings, written);
+  assert.equal(read.commandPath, wrapper);
+  assert.equal(read.canConfigure, false);
 });
 
 it("does not let an Editor change the settings", async () => {
