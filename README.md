@@ -52,6 +52,8 @@ The model list is read when Pi Roam starts and when the path changes. The last l
 
 Choose a model under **Mistral Vibe** in the model picker.
 
+Steering notifications are signal-only. The Vibe fork cancels only after verifying a matching active pre-tool phase; later steers retain Pi Roam's normal next-boundary behavior. No message content is injected early. Pi Roam hosts the canonical reprompt and final delivery from the conversation's stored input.
+
 ## Privacy and safety
 
 Prompts, tool definitions and tool results go to `vibe-acp`, which sends them to the services behind its models. Vibe signs in for itself, and Pi Roam's own credential store holds nothing for it.

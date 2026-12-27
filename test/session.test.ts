@@ -10,11 +10,12 @@ import {
 } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import os, { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, it } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import {
   BACKGROUND_CONTEXT as context,
   idOf,
@@ -25,6 +26,7 @@ import {
   uuidv7,
   withTicks,
 } from "@earendil-works/pi-roam/v1";
+import { conversationKey } from "@earendil-works/pi-roam/v1/harness";
 import { SessionModels } from "@earendil-works/pi-roam/v1/providers";
 import { makeWorkspace, Things } from "@earendil-works/pi-roam/v1/server";
 import {
@@ -36,11 +38,15 @@ import {
   owner as machineOwner,
   type PagePerson,
   person,
+  TEST_MODEL_PROVIDER,
+  testHarness,
   type TestServer,
   testServer,
   within,
 } from "@earendil-works/pi-roam/v1/testing";
 import type { EntryRecord } from "@earendil-works/pi-roam/v1/web";
+import { AgentDoc, ProviderDoc } from "@earendil-works/pi-roam/v1/worker";
+import { SessionSettings } from "@earendil-works/pi-roam/v1/worker/harness";
 
 import {
   VibeModels,
@@ -134,8 +140,8 @@ function shellQuote(value: string): string {
 }
 
 /** A copy of the plugin with production packages only, excluding development and peer dependencies. */
-async function staged(): Promise<string> {
-  const to = join(scratch, "plugin");
+async function staged(steerLog?: string): Promise<string> {
+  const to = join(scratch, steerLog === undefined ? "plugin" : "plugin-steer");
   await cp(ROOT, to, {
     recursive: true,
     filter: (path) =>
@@ -168,6 +174,32 @@ async function staged(): Promise<string> {
       cp(join(ROOT, path), join(to, path), { force: true, recursive: true }),
     ),
   );
+  if (steerLog !== undefined) {
+    const file = join(
+      to,
+      "node_modules/@andornaut/pi-vibe-acp/extensions/lib/provider-session.ts",
+    );
+    const source = await readFile(file, "utf8");
+    const importAnchor =
+      'import { createHash, randomBytes } from "node:crypto";';
+    const methodAnchor =
+      "  notifySteerRequested(cwd: string, sessionId?: string): void {\n";
+    assert.equal(source.split(importAnchor).length - 1, 1);
+    assert.equal(source.split(methodAnchor).length - 1, 1);
+    await writeFile(
+      file,
+      source
+        .replace(
+          importAnchor,
+          `import { appendFileSync } from "node:fs";\n${importAnchor}`,
+        )
+        .replace(
+          methodAnchor,
+          `${methodAnchor}    appendFileSync(${JSON.stringify(steerLog)}, ` +
+            `JSON.stringify({ cwd, sessionId }) + "\\n");\n`,
+        ),
+    );
+  }
   return to;
 }
 
@@ -573,4 +605,163 @@ it("does not let an Editor change the settings", async () => {
     context,
   );
   await assert.rejects(configure({ autoApprove: true }, ann), /no Edit/);
+});
+
+type SteerCall = {
+  readonly cwd: string;
+  readonly sessionId: string;
+};
+
+async function steerCalls(path: string): Promise<SteerCall[]> {
+  try {
+    const text = await readFile(path, "utf8");
+    return text.trim() === ""
+      ? []
+      : text
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as SteerCall);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return [];
+    }
+    throw error;
+  }
+}
+
+// Instrument the pinned fork's real notifier without replacing its behavior.
+// This covers host observation, not the fork's cancellation or pre-tool phase check.
+it("signals a host steer once and ignores initial backlog and followUp", async () => {
+  const log = join(scratch, "steer.jsonl");
+  const before = new Set(await readdir(tmpdir()));
+  const plugin = await staged(log);
+  const server = await testServer(
+    { plugins: [plugin, TEST_MODEL_PROVIDER] },
+    context,
+  );
+  let release: (() => void) | undefined;
+  try {
+    const h = await testHarness(
+      server,
+      { plugins: [plugin], settings: "agent thing" },
+      context,
+    );
+    try {
+      const open = await h.harness(context);
+      const by = await machineOwner(server, context);
+      const author = {
+        kind: "person",
+        person: by.person,
+        name: by.name,
+      } as const;
+      const root = await open.durable.root(context);
+      const rootAgent = await poll(async () => {
+        const state = await open.durable.snapshot(AgentDoc, root.id, context);
+        return state?.model === undefined ? undefined : state;
+      }, "the root model");
+      const model = rootAgent.model;
+      assert.ok(model);
+      const second = await open.durable.createConversation(
+        { ownership: { kind: "ownerless" }, agent: { model } },
+        context,
+      );
+      const key = conversationKey(second.id);
+      let entered!: () => void;
+      const enteredPromise = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      h.respond([
+        async () => {
+          entered();
+          await released;
+          return fauxAssistantMessage("done");
+        },
+      ]);
+      const submit = (text: string, whenBusy?: "steer" | "followUp") =>
+        open.submit(
+          key,
+          {
+            text,
+            requestId: uuidv7(),
+            author,
+            ...(whenBusy === undefined ? {} : { whenBusy }),
+          },
+          context,
+        );
+      const first = await submit("hold");
+      await enteredPromise;
+      const provider = await open.durable.snapshot(
+        ProviderDoc,
+        second.id,
+        context,
+      );
+      assert.ok(provider);
+      await submit("initial steer", "steer");
+      await submit("initial followUp", "followUp");
+      assert.deepEqual(await steerCalls(log), []);
+
+      await (
+        await server.client(by, context)
+      ).root(async (ctx) => {
+        const things = await ctx.get(ThingsList, {
+          workspace: h.session,
+          kind: AgentKind.name,
+          from: "",
+        } as never);
+        const [row] = (
+          await until(
+            things.list,
+            (listed) => listed.rows.length > 0,
+            within("agent", ctx),
+          )
+        ).rows;
+        const agent = await ctx.get(AgentKind.contract, {
+          workspace: h.session,
+          thing: idOf(AgentKind, row!)!,
+        } as never);
+        await withTicks(agent, "configure")!.setMain(
+          { conversation: key },
+          ctx,
+        );
+      }, context);
+      const settings = await h.host.registry(SessionSettings, context);
+      await until(
+        settings,
+        (value) => value?.known === true && value.main === key,
+        within("steer main", context),
+      );
+      await delay(150);
+      assert.deepEqual(await steerCalls(log), []);
+
+      await submit("new steer", "steer");
+      const calls = await poll(async () => {
+        const found = await steerCalls(log);
+        return found.length > 0 ? found : undefined;
+      }, "the host steer signal");
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0]!.sessionId, provider.sessionId);
+      const folder = dirname(calls[0]!.cwd);
+      assert.equal(basename(calls[0]!.cwd).startsWith("work-"), true);
+      assert.equal(
+        folder.startsWith(join(tmpdir(), "pi-roam-vibe-acp-")),
+        true,
+      );
+      assert.equal(before.has(basename(folder)), false);
+
+      await submit("new followUp", "followUp");
+      await delay(150);
+      assert.equal((await steerCalls(log)).length, 1);
+      release?.();
+      await (await open.durable.submission(first, context))!.wait(context);
+      assert.equal((await steerCalls(log)).length, 1);
+    } finally {
+      release?.();
+      await h.close(context);
+    }
+  } finally {
+    await server.close(context);
+  }
 });

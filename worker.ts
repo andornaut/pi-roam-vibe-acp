@@ -17,6 +17,7 @@ import {
 import {
   againWhen,
   SessionHarness,
+  SessionSettings,
   thingHarness,
 } from "@earendil-works/pi-roam/v1/worker/harness";
 import { ModelProviderCode } from "@earendil-works/pi-roam/v1/worker/providers";
@@ -24,6 +25,7 @@ import { ModelProviderCode } from "@earendil-works/pi-roam/v1/worker/providers";
 import { DEFAULT_SETTINGS, VibeModels, type VibeSettings } from "./contract.ts";
 import { vibeCommand } from "./environment.ts";
 import { vibePlugin } from "./plugin.ts";
+import { createSteerObserver, type SteerObserver } from "./steer-observer.ts";
 
 /** The bridge-only profile allows only Pi Roam's tools, so later Vibe tools stay disabled too. */
 const AGENT_PROFILE = `display_name = "Pi Bridge"
@@ -42,6 +44,7 @@ const NO_WAIT = {
 
 type Vibe = {
   readonly provider: Provider;
+  readonly steer: SteerObserver;
   configure(settings: VibeSettings): void;
   /** Ends every Vibe session, each running turn too unless `finishTurns`. */
   close(finishTurns: boolean): Promise<void>;
@@ -50,6 +53,7 @@ type Vibe = {
 export default defineFacet((host) => {
   contribute(host, vibePlugin.id("sessions"), (part) => {
     const harness = part.registry(SessionHarness);
+    const settings = part.registry(SessionSettings);
     const vibe = part.open(openVibe, async (opened) => {
       if (harness.value?.closing !== false) {
         await opened.close(false);
@@ -68,6 +72,12 @@ export default defineFacet((host) => {
     part.contribute(ModelProviderCode, [
       { kind: VibeModels.name, load: async () => vibe.value.provider },
     ]);
+    part.on(settings, ({ value }) => {
+      vibe.value.steer.sync(value, harness.value);
+    });
+    part.on(harness, ({ value }) => {
+      vibe.value.steer.sync(settings.value, value);
+    });
     thingHarness(part, VibeModels, (things) => {
       const read = withTicks(things.at(-1)?.ref, "readSettings");
       if (read === undefined) {
@@ -86,7 +96,9 @@ async function openVibe(): Promise<Vibe> {
     await writeFile(join(folder, "pi-bridge.toml"), AGENT_PROFILE);
     const cwd = await mkdtemp(join(folder, "work-"));
     let settings = DEFAULT_SETTINGS;
-    const pool = new VibeSessionPool({ idleReapMs: idleMs(settings) });
+    const pool = new VibeSessionPool({
+      idleReapMs: idleMs(settings),
+    });
     const provider = createVibeProvider({
       pool,
       getCwd: () => cwd,
@@ -102,8 +114,13 @@ async function openVibe(): Promise<Vibe> {
       ...NO_WAIT,
       VIBE_ACP_BIN: vibeCommand(settings.command),
     });
+    const steer = createSteerObserver(
+      cwd,
+      pool.notifySteerRequested.bind(pool),
+    );
     return {
       provider: provider as unknown as Provider,
+      steer,
       // Applies from each conversation's next request.
       configure: (next) => {
         settings = next;
@@ -114,6 +131,8 @@ async function openVibe(): Promise<Vibe> {
         });
       },
       close: async (finishTurns) => {
+        // Do not signal into the old pool while a replacement waits for its running turns to drain.
+        steer.close();
         await (finishTurns ? pool.drain() : pool.reset());
         await rm(folder, { recursive: true, force: true });
       },
