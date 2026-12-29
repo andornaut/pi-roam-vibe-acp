@@ -12,8 +12,10 @@ import {
   defineFacet,
   type Provider,
   reportError,
+  type SessionId,
   withTicks,
 } from "@earendil-works/pi-roam/v1";
+import { WorkerRuntime } from "@earendil-works/pi-roam/v1/worker";
 import {
   againWhen,
   SessionHarness,
@@ -54,7 +56,9 @@ export default defineFacet((host) => {
   contribute(host, vibePlugin.id("sessions"), (part) => {
     const harness = part.registry(SessionHarness);
     const settings = part.registry(SessionSettings);
-    const vibe = part.open(openVibe, async (opened) => {
+    const { session } = part.registry(WorkerRuntime).value;
+    const open = () => openVibe(session);
+    const vibe = part.open(open, async (opened) => {
       if (harness.value?.closing !== false) {
         await opened.close(false);
         return;
@@ -90,7 +94,7 @@ export default defineFacet((host) => {
 });
 
 /** The worker's Vibe sessions start in an empty temporary folder. */
-async function openVibe(): Promise<Vibe> {
+async function openVibe(session: SessionId): Promise<Vibe> {
   const folder = await mkdtemp(join(tmpdir(), "pi-roam-vibe-acp-"));
   try {
     await writeFile(join(folder, "pi-bridge.toml"), AGENT_PROFILE);
@@ -112,6 +116,7 @@ async function openVibe(): Promise<Vibe> {
     });
     provider.setEnv({
       ...NO_WAIT,
+      PI_ROAM_SESSION_ID: session,
       VIBE_ACP_BIN: vibeCommand(settings.command),
     });
     const steer = createSteerObserver(
@@ -127,6 +132,7 @@ async function openVibe(): Promise<Vibe> {
         pool.setIdleReapMs(idleMs(next));
         provider.setEnv({
           ...NO_WAIT,
+          PI_ROAM_SESSION_ID: session,
           VIBE_ACP_BIN: vibeCommand(next.command),
         });
       },

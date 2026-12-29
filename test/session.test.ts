@@ -640,6 +640,24 @@ for (const ownTools of [false, true]) {
   });
 }
 
+it("passes the worker session ID to a started Vibe", async () => {
+  const seen = join(scratch, "session-id.json");
+  const hook = join(scratch, "session-id.cjs");
+  await writeFile(
+    hook,
+    `require("node:fs").writeFileSync(${JSON.stringify(seen)},
+      JSON.stringify(process.env.PI_ROAM_SESSION_ID ?? null));`,
+  );
+  await poll(async () => {
+    const models = await offered();
+    return models.join(",") === "fake-one,fake-two" ? true : undefined;
+  }, "the initial models");
+  await writeWrapperWithNodeOptions(wrapper, ["--require", hook], "normal");
+  const session = await start();
+  await say(session, "first");
+  assert.equal(JSON.parse(await readFile(seen, "utf8")), session);
+});
+
 it("refreshes the catalog and uses a changed command for later sessions", async () => {
   const secondWrapper = join(scratch, "vibe-acp-second");
   await writeWrapper(secondWrapper, "normal", "--model-id", "second-model");
