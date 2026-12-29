@@ -140,7 +140,9 @@ it("is discovered, and an Admin's change goes through the provider", async () =>
   );
   assert.equal(on.screen.queryByText(readOnlyNote), null);
   assert.equal(on.screen.queryByText(configKeptReadOnlyNote), null);
-  await on.user.click(on.screen.getByRole("switch", { name: "Auto approval" }));
+  await on.user.click(
+    on.screen.getByRole("switch", { name: /^Auto approval/ }),
+  );
   await waitFor(() => assert.equal(settings.value.autoApprove, true));
   assert.deepEqual(
     on.log.calls

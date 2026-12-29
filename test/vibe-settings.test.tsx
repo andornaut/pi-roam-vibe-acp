@@ -57,6 +57,12 @@ const descriptionOf = (control: HTMLElement) => {
   return description.textContent ?? "";
 };
 
+const rowText = (control: HTMLElement) => {
+  const row = control.closest("li");
+  assert.ok(row);
+  return row.textContent ?? "";
+};
+
 it("turns on auto approval and says when it has no effect", async () => {
   page.render(
     <VibeOptions
@@ -67,13 +73,13 @@ it("turns on auto approval and says when it has no effect", async () => {
   );
   await page.screen.findByText(/No effect while Vibe's own tools are off/);
   await page.user.click(
-    page.screen.getByRole("switch", { name: "Auto approval" }),
+    page.screen.getByRole("switch", { name: /^Auto approval/ }),
   );
   await waitFor(() => assert.deepEqual(sent, [{ autoApprove: true }]));
   assert.deepEqual(page.errors, []);
 });
 
-it("names switches by their labels and links all field help", async () => {
+it("names switches by their labels and presents all field help", async () => {
   page.render(
     <VibeOptions
       commandPath={COMMAND_PATH}
@@ -82,17 +88,17 @@ it("names switches by their labels and links all field help", async () => {
     />,
   );
   const ownTools = await page.screen.findByRole("switch", {
-    name: "Vibe's own tools",
+    name: /^Vibe's own tools/,
   });
   const autoApprove = await page.screen.findByRole("switch", {
-    name: "Auto approval",
+    name: /^Auto approval/,
   });
+  const list = ownTools.closest("ul");
+  assert.ok(list);
+  assert.ok(list.contains(autoApprove));
+  assert.match(rowText(ownTools), /Let Vibe use its own file and shell tools/);
   assert.match(
-    descriptionOf(ownTools),
-    /^Let Vibe use its own file and shell tools/,
-  );
-  assert.match(
-    descriptionOf(autoApprove),
+    rowText(autoApprove),
     /No effect while Vibe's own tools are off/,
   );
 

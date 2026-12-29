@@ -4,7 +4,6 @@ import {
   Fieldset,
   Input,
   Stack,
-  Switch,
   Text,
 } from "@earendil-works/elanor-react";
 import {
@@ -12,6 +11,7 @@ import {
   ErrorLine,
   RowList,
   RowNote,
+  SwitchRow,
   type ThingSettingsProps,
   useAction,
   useMessages,
@@ -114,34 +114,36 @@ export function VibeOptions({
     void action.run((ctx) => edit!.configure(change, ctx));
   return (
     <Stack align="stretch" gap="small">
-      <VibeSwitch
-        checked={settings.ownTools}
-        data={{ "data-vibe-own-tools": String(settings.ownTools) }}
-        description={t("ownToolsHint")}
-        disabled={action.pending}
-        label={t("ownTools")}
-        onChange={
-          edit === undefined
-            ? undefined
-            : (ownTools: boolean) => turn({ ownTools })
-        }
-      />
-      <VibeSwitch
-        checked={settings.autoApprove}
-        data={{ "data-vibe-auto-approve": String(settings.autoApprove) }}
-        description={
-          settings.ownTools
-            ? t("autoApproveHint")
-            : `${t("autoApproveHint")} ${t("autoApproveIdle")}`
-        }
-        disabled={action.pending}
-        label={t("autoApprove")}
-        onChange={
-          edit === undefined
-            ? undefined
-            : (autoApprove: boolean) => turn({ autoApprove })
-        }
-      />
+      <RowList>
+        <SwitchRow
+          checked={settings.ownTools}
+          data={{ "data-vibe-own-tools": String(settings.ownTools) }}
+          description={t("ownToolsHint")}
+          disabled={action.pending}
+          label={t("ownTools")}
+          onChange={
+            edit === undefined
+              ? undefined
+              : (ownTools: boolean) => turn({ ownTools })
+          }
+        />
+        <SwitchRow
+          checked={settings.autoApprove}
+          data={{ "data-vibe-auto-approve": String(settings.autoApprove) }}
+          description={
+            settings.ownTools
+              ? t("autoApproveHint")
+              : `${t("autoApproveHint")} ${t("autoApproveIdle")}`
+          }
+          disabled={action.pending}
+          label={t("autoApprove")}
+          onChange={
+            edit === undefined
+              ? undefined
+              : (autoApprove: boolean) => turn({ autoApprove })
+          }
+        />
+      </RowList>
       <ErrorLine text={action.error} />
       <Fieldset.Root>
         <Fieldset.Legend>{t("sessionFields")}</Fieldset.Legend>
@@ -176,48 +178,6 @@ export function VibeOptions({
         </Stack>
       </Fieldset.Root>
     </Stack>
-  );
-}
-
-/** A switch whose accessible name is its visible label, with help as its description. */
-function VibeSwitch({
-  checked,
-  data,
-  description,
-  disabled,
-  label,
-  onChange,
-}: {
-  readonly checked: boolean;
-  readonly data: Readonly<Record<`data-${string}`, string | undefined>>;
-  readonly description: string;
-  readonly disabled: boolean;
-  readonly label: string;
-  readonly onChange: ((checked: boolean) => void) | undefined;
-}) {
-  const id = useId();
-  const labelId = `${id}-label`;
-  const descriptionId = `${id}-description`;
-  return (
-    <Field.Root>
-      <Stack direction="row" gap="small" align="center">
-        <Switch.Root
-          id={id}
-          aria-labelledby={labelId}
-          aria-describedby={descriptionId}
-          checked={checked}
-          disabled={disabled || onChange === undefined}
-          onCheckedChange={onChange}
-          {...data}
-        >
-          <Switch.Thumb />
-        </Switch.Root>
-        <Field.Label id={labelId} htmlFor={id}>
-          {label}
-        </Field.Label>
-      </Stack>
-      <Field.Description id={descriptionId}>{description}</Field.Description>
-    </Field.Root>
   );
 }
 
